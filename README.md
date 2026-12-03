@@ -1,6 +1,6 @@
 # rs-mmap
 
-Safe file snapshots, verified and trusted memory maps, and fixed-layout records for Rust. Version 0.4.0 requires Rust 1.99 or later.
+Safe file snapshots, verified and trusted memory maps, and fixed-layout records for Rust. Version 0.4.1 requires Rust 1.99 or later.
 
 ## Reading a file
 
@@ -31,21 +31,7 @@ For a file that is complete and will not be rewritten, such as a closed log segm
 
 Both are `unsafe` because the OS does not enforce the promise: the file must not be modified or truncated, by any handle or process, while a mapping is alive. Changed bytes become visible in existing views, and reading past a truncated end terminates the process. An active log does not meet this contract; follow it with `ReadOnlyFile::new` and map segments after rotation closes them.
 
-```rust
-# #[cfg(any(unix, windows))] {
-use rs_mmap::ReadOnlyFile;
-use std::io::Write;
-
-let mut file = tempfile::tempfile()?;
-file.write_all(b"closed segment\n")?;
-// SAFETY: this example owns the only handle and has finished writing.
-let source = unsafe { ReadOnlyFile::new_stable(file)? };
-let view = source.view(7, 7)?;
-assert!(view.is_file_mapped());
-assert_eq!(&*view, b"segment");
-# }
-# Ok::<(), rs_mmap::MmapError>(())
-```
+After establishing that guarantee, construct the stable source and request checked windows with `source.view(offset, len)`.
 
 | File | Constructor | Copies? |
 | --- | --- | --- |
@@ -114,14 +100,53 @@ assert_eq!(address, shared.as_ptr());
 
 Ordinary files still use safe snapshots. Version 0.4 adds the unsafe stable-file constructors described above and a default 64 MiB snapshot limit. Applications matching on `MemoryAdvice` must remove uses of `DontNeed`, `Cold`, and `PageOut`. Use a smaller window or configure `max_snapshot` when upgrading callers that take larger snapshots.
 
-## Platform support and migration from 0.2
+## Shared mappings
 
-- The crate denies unsafe Rust everywhere except `src/trusted.rs`, which holds the two `unsafe` stable-file constructors, their call into memmap2, and the Windows mapping-object code. CI fails if any other module opts out. All other native mapping and typed casts use the safe interfaces of memmap2 and bytemuck. On WebAssembly, `ReadOnlyMmap::from_vec`, `from_bytes`, and checked slices work in memory. File mapping returns `UnsupportedPlatform`.
-- The 0.2 file-stability contract remains available through `new_stable` and `map_stable`. On Windows a stable source again reuses one file-mapping object across its views, the design behind the repeated-window gains measured on the 0.2.x backend; the 0.4 implementation has not been re-measured on Windows. Importing an externally created section (`from_section`) is not available. [Historical measurements](https://github.com/codixor/rs-mmap/tree/v0.2.3/benchmarks)
-- The `AsyncMmap` adapter has been removed. Opening, snapshotting, and flushing are blocking operations. Tokio applications can offload the entire operation with `spawn_blocking`.
-- `MemoryAdvice` keeps the hints the safe API can apply: `Normal`, `Random`, `Sequential` and `WillNeed`. `DontNeed`, `Cold` and `PageOut` are removed.
-- Raw protection flags, live resizing, and raw-pointer NUMA binding are outside the safe API. `unstable` enables `numa` for Linux topology queries and `huge-pages` for explicit Linux anonymous allocations. Unsupported requests return errors. Serde configurations using retired options must be migrated.
-- The development toolchain is Rust 1.100.0. CI checks the minimum version, native tests, mobile and WebAssembly builds, both dependency graphs, the confinement of unsafe code, and bounded Linux fuzz targets with AddressSanitizer. `cargo bench --bench file_windows` compares copied snapshots, stable mappings and positional `std::fs` reads on the current machine.
+Enable `shared` on Unix or Windows targets with 64-bit atomics. Defaults are unchanged. Ordinary `map_readwrite()` still creates a snapshot and writes it back only on explicit flush. A `SharedMmap` is live. Another process sees writes without a flush. Call `flush()` for file writeback and data synchronization.
+
+```rust
+# #[cfg(all(feature = "shared", target_os = "linux", target_has_atomic = "64"))] {
+use rs_mmap::SharedMmap;
+use std::sync::atomic::Ordering;
+
+let writer = SharedMmap::sealed(64)?;
+let reader = SharedMmap::from_sealed_fd(&writer)?;
+writer.write_from(8, b"ready")?;
+writer.atomic_u64(0)?.store(1, Ordering::Release);
+if reader.atomic_u64(0)?.load(Ordering::Acquire) == 1 {
+    let mut bytes = [0; 5];
+    reader.read_into(8, &mut bytes)?;
+    assert_eq!(&bytes, b"ready");
+}
+# }
+# Ok::<(), rs_mmap::MmapError>(())
+```
+
+For an ordinary writable file, use the unsafe `MmapOptions::map_shared` constructor. Keep the file from shrinking below the mapped extent for the entire mapping lifetime, including after growth. The physical extent covers complete eight-byte words. For example, a logical 13-byte window at offset zero needs at least 16 bytes of backing. Supply the logical length with `.len(13)`. The constructor rejects insufficient backing. Linux `sealed(len)` rounds its descriptor up automatically and exposes the requested logical length. Reopening the descriptor exposes the padded length. Both shrink and grow seals are checked before trusting a supplied descriptor.
+
+**Interprocess access protocol.** All participants must coordinate conflicting accesses. Use the same aligned 64-bit atomic words and native byte order in every mapping. Mixing independent byte stores, overlapping atomic widths or ordinary concurrent writes is outside that protocol. The checked `atomic_u8`, `atomic_u32`, `atomic_u64` and `atomic_u64_slice` views use a common word width internally. Smaller stores preserve adjacent fields with compare-and-exchange. Offsets are bytes, alignment follows the file offset, and the slice count is in words. No live byte references escape. Copies spanning words can see multiple updates. Use an application publication protocol for coherent records. Visibility and durability are separate.
+
+`grow(self, new_len)` consumes the old view and reopens the same file. Growth inside existing backing works on supported native targets. Linux and Windows can also extend the file, subject to filesystem, seals and open handles. Elsewhere extend the file first. Failed growth consumes the handle and an extension can remain on disk. No shrinking is offered.
+
+## Migrating from 0.2
+
+| Earlier API | 0.4.1 equivalent |
+| --- | --- |
+| Shared writable mapping, `.shared()` | Enable `shared` and use `map_shared` with atomic views or copies. |
+| Private mapping, `.private()` | Use `map_copy()` for private edits. |
+| Stable read-only mappings | Use `new_stable` or `map_stable` only while the file stays immutable. Windows reuses a mapping object across windows. External section import remains unavailable. |
+| `AsyncMmap` | Enable `tokio`. Use builder methods `open_async`, `map_readonly_async`, `map_readwrite_async`, `Arc<ReadOnlyFile>::snapshot_async` and `Arc<Mmap<ReadWrite>>::flush_async`. These run on the blocking pool. Later direct page accesses can still block. Cancelling a wait does not cancel work already running. |
+| `MemoryAdvice::DontNeed` | Linux `release_pages(range)` on shared or known stable read-only file mappings. The kernel operates at page granularity. Snapshots, private and unclassified imported maps are rejected. |
+| `MemoryAdvice::Cold`, `MemoryAdvice::PageOut` | No direct equivalent. Releasing residency has different semantics. |
+| Protection flags | Choose a typed mode. Changing page permissions underneath outstanding Rust references can invalidate their access guarantees. |
+| Resize | Consume a shared mapping with `grow`. Existing views cannot survive remapping and truncation would invalidate peers. |
+| `NumaBinder` | Enable `numa` for mapping-bound `bind_to_node(NumaNode(...))`. Linux requests a policy for future faults. Existing pages are not migrated and shared file placement depends on the kernel. Unsupported backings and platforms return errors. |
+
+## Platform checks
+
+WebAssembly supports owned bytes and checked slices. Native file mappings and the Tokio wrappers are unavailable there. The development toolchain is Rust 1.100. CI also checks the Rust 1.99 minimum, mobile and WebAssembly compilation, dependency policy, bounded Linux fuzzing, Miri on the in-memory atomic logic and the public API against 0.4.0. Only `src/trusted.rs` may contain unsafe Rust, including in tests and benchmarks.
+
+Run `cargo bench --bench file_windows` for snapshots and positional reads, plus a verified sealed mapping on Linux. For the original trusted mapping comparison on native systems run `cargo test --release --lib trusted_file_windows -- --ignored`. Both use a 64 MiB fixture by default. [Historical measurements](https://github.com/codixor/rs-mmap/tree/v0.2.3/benchmarks) predate this release.
 
 ## Releases
 

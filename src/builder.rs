@@ -263,3 +263,24 @@ impl MmapOptions<HasPath> {
         Ok(opts.map_anon()?)
     }
 }
+
+#[cfg(all(feature = "shared", any(unix, windows), target_has_atomic = "64"))]
+impl MmapOptions<HasPath> {
+    pub(crate) fn shared_parts(self) -> Result<(std::fs::File, u64, usize)> {
+        self.check_file_options()?;
+        if !matches!(self.advice, MemoryAdvice::Normal) || self.prefault {
+            return Err(MmapError::InvalidConfiguration(
+                "shared mappings require normal advice and no prefault".into(),
+            ));
+        }
+        let path = self.path.ok_or_else(|| {
+            MmapError::InvalidConfiguration("shared mappings require a file".into())
+        })?;
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(path)?;
+        let len = crate::read_only_file::range_len(file.metadata()?.len(), self.offset, self.len)?;
+        Ok((file, self.offset, len))
+    }
+}

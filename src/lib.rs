@@ -14,7 +14,13 @@
     clippy::unused_self
 )]
 
+#[cfg(all(feature = "shared", any(unix, windows), target_has_atomic = "64"))]
+mod shared;
+#[cfg(all(feature = "shared", any(unix, windows), target_has_atomic = "64"))]
+pub use shared::{AtomicU8View, AtomicU32View, AtomicU64Slice, AtomicU64View, SharedMmap};
 mod advice;
+#[cfg(all(feature = "tokio", not(target_arch = "wasm32")))]
+mod asynchronous;
 mod builder;
 #[cfg(any(unix, windows))]
 mod read_only_file;
@@ -66,6 +72,8 @@ enum Backing {
     Owned(Arc<[u8]>),
     #[cfg(any(unix, windows))]
     Memmap2(Arc<memmap2::Mmap>),
+    #[cfg(any(unix, windows))]
+    StableFile(Arc<memmap2::Mmap>),
     /// A view of a shared Windows mapping object created for a stable file.
     #[cfg(windows)]
     Section(Arc<trusted::SectionView>),
@@ -125,7 +133,7 @@ impl ReadOnlyMmap {
         match &self.backing {
             Backing::Owned(bytes) => bytes,
             #[cfg(any(unix, windows))]
-            Backing::Memmap2(map) => map,
+            Backing::Memmap2(map) | Backing::StableFile(map) => map,
             #[cfg(windows)]
             Backing::Section(view) => view.as_slice(),
         }

@@ -238,6 +238,38 @@ impl From<memmap2::MmapMut> for Mmap<ReadWrite> {
     }
 }
 
+#[cfg(all(feature = "numa", any(unix, windows)))]
+mod placement {
+    use super::{CopyOnWrite, Mmap, ReadOnly, ReadOnlyMmap, ReadWrite, Result};
+    use crate::{NumaNode, trusted::bind_native};
+    impl ReadOnlyMmap {
+        /// Request a Linux NUMA policy for future faults. Heap pages can
+        /// contain unrelated allocations and cannot be bound here.
+        pub fn bind_to_node(&self, node: NumaNode) -> Result<()> {
+            if matches!(self.backing, crate::Backing::Owned(_)) {
+                return Err(crate::MmapError::UnsupportedPlatform);
+            }
+            bind_native(self.as_ptr(), self.len(), node)
+        }
+    }
+    impl Mmap<ReadOnly> {
+        pub fn bind_to_node(&self, node: NumaNode) -> Result<()> {
+            self.0.0.bind_to_node(node)
+        }
+    }
+    macro_rules! writable {
+        ($mode:ty) => {
+            impl Mmap<$mode> {
+                pub fn bind_to_node(&self, node: NumaNode) -> Result<()> {
+                    bind_native(self.as_ptr(), self.len(), node)
+                }
+            }
+        };
+    }
+    writable!(ReadWrite);
+    writable!(CopyOnWrite);
+}
+
 #[cfg(all(test, any(unix, windows)))]
 mod tests {
     use crate::MmapOptions;

@@ -103,7 +103,9 @@ impl ReadOnlyFile {
         {
             Ok(map) => {
                 return Ok(FileView {
-                    bytes: map.into(),
+                    bytes: ReadOnlyMmap {
+                        backing: crate::Backing::StableFile(std::sync::Arc::new(map)),
+                    },
                     file_mapped: true,
                 });
             }
@@ -179,7 +181,8 @@ impl FileView {
             return Ok(());
         }
         #[cfg(unix)]
-        if let crate::Backing::Memmap2(map) = &self.bytes.backing {
+        if let crate::Backing::Memmap2(map) | crate::Backing::StableFile(map) = &self.bytes.backing
+        {
             let hint = match advice {
                 MemoryAdvice::Sequential => memmap2::Advice::Sequential,
                 MemoryAdvice::Random => memmap2::Advice::Random,
@@ -200,5 +203,16 @@ impl Deref for FileView {
 impl AsRef<[u8]> for FileView {
     fn as_ref(&self) -> &[u8] {
         self
+    }
+}
+
+impl FileView {
+    /// Release Linux page residency on a stable file view.
+    pub fn release_pages(&self, range: Range<usize>) -> Result<()> {
+        self.bytes.release_pages(range)
+    }
+    #[cfg(feature = "numa")]
+    pub fn bind_to_node(&self, node: crate::NumaNode) -> Result<()> {
+        self.bytes.bind_to_node(node)
     }
 }

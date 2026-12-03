@@ -6,7 +6,7 @@ repository = "https://github.com/codixor/rs-mmap"
 edition = "2024"
 rust-version = "1.99"
 license = "MIT OR Apache-2.0"
-version = "0.4.0"
+version = "0.4.1"
 include = ["/src/**", "/tests/**", "/examples/**", "/benches/**", "/Cargo.toml", "/Cargo.lock", "/rust-toolchain.toml", "/README.md", "/LICENSE-*"]
 keywords = ["mmap", "memmap", "bytes", "io"]
 categories = ["filesystem", "memory-management"]
@@ -32,12 +32,17 @@ windows-sys = { version = "0.61.2", features = [
   "Win32_System_SystemInformation",
 ] }
 
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+tokio = { version = "1", features = ["rt"], optional = true }
+
 [dev-dependencies]
+proptest = { version = "1", default-features = false, features = ["std"] }
 tempfile = "3.27.0"
 serde_json = { version = "1.0.149", default-features = false, features = ["std"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-rustix = { version = "1.1", optional = true, features = ["thread"] }
+libc = "0.2"
+rustix = { version = "1.1", optional = true, features = ["thread", "fs", "param"] }
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 rustix = { version = "1.1", features = ["fs"] }
@@ -47,6 +52,8 @@ criterion = { version = "0.8.2", default-features = false, features = ["cargo_be
 
 [features]
 default = []
+shared = ["dep:rustix"]
+tokio = ["dep:tokio"]
 huge-pages = []
 numa = ["dep:rustix"]
 unstable = ["numa", "huge-pages"]
