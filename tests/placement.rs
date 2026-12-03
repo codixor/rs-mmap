@@ -30,7 +30,7 @@ fn placement_requests_a_real_node_or_reports_the_os_restriction() {
                 std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::Unsupported
             ) =>
         {
-            eprintln!("kernel denied placement: {e}")
+            eprintln!("kernel denied placement: {e}");
         }
         Err(e) => panic!("node binding failed: {e}"),
     }

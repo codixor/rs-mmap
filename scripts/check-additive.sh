@@ -19,10 +19,10 @@ for key, value in old.items():
         raise SystemExit(f"changed existing feature {key}")
 PY
 for mode in default all; do
-  args=()
-  if [[ "$mode" == all ]]; then args+=(--all-features); fi
-  (cd "$tmp/base" && cargo +nightly public-api "${args[@]}") | sort > "$tmp/before"
-  cargo +nightly public-api "${args[@]}" | sort > "$tmp/after"
+  set --
+  if [[ "$mode" == all ]]; then set -- --all-features; fi
+  (cd "$tmp/base" && cargo +nightly public-api "$@") | sort > "$tmp/before"
+  cargo +nightly public-api "$@" | sort > "$tmp/after"
   test -s "$tmp/before"
   test -s "$tmp/after"
   comm -23 "$tmp/before" "$tmp/after" > "$tmp/missing"
