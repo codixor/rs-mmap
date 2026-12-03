@@ -6,11 +6,13 @@ base=04ca495c1655b93413e90b8a5253c1bcf3fea8d0 # v0.4.0
 tmp=$(mktemp -d)
 mkdir "$tmp/base"
 git archive "$base" | tar -x -C "$tmp/base"
-python3 - "$tmp/base/Cargo.toml" <<'PY'
-import sys, tomllib
+python=python3
+if [[ "${RUNNER_OS:-}" == Windows ]]; then python=python; fi
+"$python" - "$tmp/base/Cargo.toml" <<'PY'
+import json, subprocess, sys
 def features(path):
-    with open(path, "rb") as f:
-        return tomllib.load(f)["features"]
+    data = subprocess.check_output(["cargo", "+nightly", "metadata", "--no-deps", "--format-version", "1", "--manifest-path", path])
+    return json.loads(data)["packages"][0]["features"]
 old, new = features(sys.argv[1]), features("Cargo.toml")
 for key, value in old.items():
     if new.get(key) != value:

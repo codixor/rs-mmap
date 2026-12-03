@@ -188,43 +188,71 @@ impl SharedMmap {
     /// Copy with acquire loads, one aligned word at a time.
     pub fn read_into(&self, offset: usize, dst: &mut [u8]) -> Result<()> {
         self.check(offset, dst.len(), 1)?;
-        let mut pos = 0;
-        while pos < dst.len() {
-            let at = offset + pos;
-            let start = (self.0.address() + at) % 8;
-            let n = (8 - start).min(dst.len() - pos);
-            let bytes = self.0.word(at).load(Ordering::Acquire).to_ne_bytes();
-            dst[pos..pos + n].copy_from_slice(&bytes[start..start + n]);
-            pos += n;
-        }
+        copy_out(self.0.address(), offset, dst, |at| self.0.word(at));
         Ok(())
     }
     /// Copy with release stores or masked updates. Validate the entire range first.
     pub fn write_from(&self, offset: usize, src: &[u8]) -> Result<()> {
         self.check(offset, src.len(), 1)?;
-        let mut pos = 0;
-        while pos < src.len() {
-            let at = offset + pos;
-            let start = (self.0.address() + at) % 8;
-            let n = (8 - start).min(src.len() - pos);
-            let mut bytes = [0; 8];
-            bytes[start..start + n].copy_from_slice(&src[pos..pos + n]);
-            let bits = u64::from_ne_bytes(bytes);
-            let field = self.field(at, n);
-            if n == 8 {
-                field.word.store(bits, Ordering::Release);
-            } else {
-                let _ = field.update(Ordering::Release, |_| Some(field.extract(bits)));
-            }
-            pos += n;
-        }
+        copy_in(self.0.address(), offset, src, |at| self.0.word(at));
         Ok(())
+    }
+}
+
+fn copy_out<'a>(base: usize, offset: usize, dst: &mut [u8], word: impl Fn(usize) -> &'a AtomicU64) {
+    let mut pos = 0;
+    while pos < dst.len() {
+        let at = offset + pos;
+        let start = (base + at) % 8;
+        let n = (8 - start).min(dst.len() - pos);
+        let bytes = word(at).load(Ordering::Acquire).to_ne_bytes();
+        dst[pos..pos + n].copy_from_slice(&bytes[start..start + n]);
+        pos += n;
+    }
+}
+fn copy_in<'a>(base: usize, offset: usize, src: &[u8], word: impl Fn(usize) -> &'a AtomicU64) {
+    let mut pos = 0;
+    while pos < src.len() {
+        let at = offset + pos;
+        let start = (base + at) % 8;
+        let n = (8 - start).min(src.len() - pos);
+        let mut bytes = [0; 8];
+        bytes[start..start + n].copy_from_slice(&src[pos..pos + n]);
+        let bits = u64::from_ne_bytes(bytes);
+        let field = Field::new(word(at), start, n);
+        if n == 8 {
+            field.word.store(bits, Ordering::Release);
+        } else {
+            let _ = field.update(Ordering::Release, |_| Some(field.extract(bits)));
+        }
+        pos += n;
     }
 }
 
 #[cfg(test)]
 mod view_tests {
     use super::*;
+    #[test]
+    fn copies_cross_words_without_changing_padding() {
+        let words = [const { AtomicU64::new(u64::MAX) }; 4];
+        let word = |at: usize| &words[at / 8];
+        for offset in 0..8 {
+            for w in &words {
+                w.store(u64::MAX, Ordering::Relaxed);
+            }
+            let input = *b"two partial words";
+            copy_in(0, offset, &input, word);
+            let mut actual = [0; 32];
+            copy_out(0, 0, &mut actual, word);
+            let mut expected = [255; 32];
+            expected[offset..offset + input.len()].copy_from_slice(&input);
+            assert_eq!(actual, expected);
+            let mut read = [0; 17];
+            copy_out(0, offset, &mut read, word);
+            assert_eq!(read, input);
+        }
+    }
+
     #[test]
     fn overlapping_views_keep_neighbors() {
         let word = AtomicU64::new(u64::MAX);

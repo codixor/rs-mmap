@@ -1,4 +1,4 @@
-//! Experimental, read-only NUMA topology queries.
+//! NUMA topology queries. Mapping-bound policy requests are implemented in trusted.rs.
 use crate::{MmapError, Result};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

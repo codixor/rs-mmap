@@ -697,7 +697,10 @@ pub(crate) fn bind_native(ptr: *const u8, len: usize, node: crate::NumaNode) -> 
             ));
         }
         let bits = c_ulong::BITS;
-        let mut mask = vec![0_u32 as c_ulong; (node.0 / bits + 1) as usize];
+        // Linux get_nodes decrements maxnode before copying the bitmap.
+        // Include the highest requested bit even at a machine-word boundary.
+        let maxnode = node.0 + 2;
+        let mut mask = vec![c_ulong::default(); maxnode.div_ceil(bits) as usize];
         mask[(node.0 / bits) as usize] = 1 << (node.0 % bits);
         let page = rustix::param::page_size();
         let delta = ptr.addr() % page;
@@ -711,8 +714,8 @@ pub(crate) fn bind_native(ptr: *const u8, len: usize, node: crate::NumaNode) -> 
                 len + delta,
                 MPOL_BIND,
                 mask.as_ptr(),
-                c_ulong::from(node.0 + 1),
-                0_u32 as c_ulong,
+                c_ulong::from(maxnode),
+                c_ulong::default(),
             )
         };
         if result != 0 {

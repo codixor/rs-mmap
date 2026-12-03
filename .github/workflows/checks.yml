@@ -64,7 +64,11 @@ jobs:
       - run: cargo +nightly-2026-10-31 fuzz run --target x86_64-unknown-linux-gnu --sanitizer address file_windows -- -runs=20000 -max_len=8 -timeout=5 -rss_limit_mb=512
 
   compatibility:
-    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2025, macos-15]
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
@@ -76,6 +80,7 @@ jobs:
         with:
           tool: cargo-public-api@0.53.0
       - name: Reject public API removals and changes since 0.4.0
+        shell: bash
         run: bash scripts/check-additive.sh
 
   miri:
