@@ -165,8 +165,8 @@ impl Mmap<ReadWrite> {
     /// Replaces the file at `path` with the complete region through a synced
     /// temporary file and a rename, then writes back to the new file.
     pub(crate) fn replace_file(&self, path: &std::path::Path) -> Result<()> {
-        use std::sync::atomic::{AtomicU64, Ordering};
-        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static COUNTER: AtomicUsize = AtomicUsize::new(0);
 
         let Destination::File { handle, offset: 0 } = &self.0.destination else {
             return Err(MmapError::UnsupportedPlatform);
@@ -243,10 +243,10 @@ mod placement {
     use super::{CopyOnWrite, Mmap, ReadOnly, ReadOnlyMmap, ReadWrite, Result};
     use crate::{NumaNode, trusted::bind_native};
     impl ReadOnlyMmap {
-        /// Request a Linux NUMA policy for future faults. Heap pages can
-        /// contain unrelated allocations and cannot be bound here.
+        /// Request a Linux NUMA policy for future faults on known anonymous storage.
+        /// Existing pages are not moved. File, heap and imported backings are rejected.
         pub fn bind_to_node(&self, node: NumaNode) -> Result<()> {
-            if matches!(self.backing, crate::Backing::Owned(_)) {
+            if !matches!(self.backing, crate::Backing::Anonymous(_)) {
                 return Err(crate::MmapError::UnsupportedPlatform);
             }
             bind_native(self.as_ptr(), self.len(), node)
@@ -257,11 +257,24 @@ mod placement {
             self.0.0.bind_to_node(node)
         }
     }
+    impl ReadWrite {
+        fn bind(&self, node: NumaNode) -> Result<()> {
+            if matches!(self.destination, super::Destination::Native) {
+                return Err(crate::MmapError::UnsupportedPlatform);
+            }
+            bind_native(self.bytes.as_ptr(), self.bytes.len(), node)
+        }
+    }
+    impl CopyOnWrite {
+        fn bind(&self, node: NumaNode) -> Result<()> {
+            self.0.bind(node)
+        }
+    }
     macro_rules! writable {
         ($mode:ty) => {
             impl Mmap<$mode> {
                 pub fn bind_to_node(&self, node: NumaNode) -> Result<()> {
-                    bind_native(self.as_ptr(), self.len(), node)
+                    self.0.bind(node)
                 }
             }
         };

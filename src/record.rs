@@ -23,20 +23,19 @@ impl<T: ZeroCopyView> MmapStruct<T> {
     /// Creates a new file containing `initial`. An existing path is never overwritten.
     pub fn create(path: impl AsRef<Path>, initial: T) -> Result<Self> {
         Self::size()?;
+        let path = std::path::absolute(path)?;
         let mut file = File::options()
             .read(true)
             .write(true)
             .create_new(true)
             .open(&path)?;
         file.write_all(bytemuck::bytes_of(&initial))?;
-        Self::from_file(file, path.as_ref())
+        Self::from_file(file, path)
     }
     /// Opens an existing record for explicit write-back.
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
-        Self::from_file(
-            File::options().read(true).write(true).open(&path)?,
-            path.as_ref(),
-        )
+        let path = std::path::absolute(path)?;
+        Self::from_file(File::options().read(true).write(true).open(&path)?, path)
     }
     fn size() -> Result<usize> {
         let size = size_of::<T>();
@@ -47,7 +46,7 @@ impl<T: ZeroCopyView> MmapStruct<T> {
         }
         Ok(size)
     }
-    fn from_file(file: File, path: &Path) -> Result<Self> {
+    fn from_file(file: File, path: PathBuf) -> Result<Self> {
         let size = Self::size()?;
         let len = file.metadata()?.len();
         if len != size as u64 {
@@ -60,7 +59,7 @@ impl<T: ZeroCopyView> MmapStruct<T> {
         map.view::<T>()?;
         Ok(Self {
             map,
-            path: path.to_owned(),
+            path,
             record: PhantomData,
         })
     }
@@ -71,14 +70,13 @@ impl<T: ZeroCopyView> MmapStruct<T> {
 
     /// Replaces the record's file as a whole: the record is written to a
     /// temporary file in the same directory, synced, and renamed over the
-    /// original. After a crash the path holds either the complete old record
-    /// or the complete new one.
+    /// original. A directory sync error can occur after replacement.
     ///
-    /// The rename creates a new file under the same name. Other open handles,
-    /// advisory locks and hard links keep referring to the old file, and the
-    /// new file belongs to the current user. The path is the one given to
-    /// `create` or `open`; a relative path is resolved against the current
-    /// directory at each call. The directory must be writable.
+    /// The destination is the absolute path resolved once at create/open.
+    /// Changing the working directory cannot redirect a flush. Coordinate
+    /// external renames, symlink changes and writers: this operation replaces
+    /// the current directory entry even if its identity changed. Existing
+    /// handles, locks and hard links continue to refer to the previous file.
     pub fn flush_atomic(&self) -> Result<()> {
         self.map.replace_file(&self.path)
     }

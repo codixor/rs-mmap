@@ -191,3 +191,48 @@ fn anonymous_memory_has_no_writeback_destination() {
     map.flush().unwrap();
     assert_eq!(&*map, &[7; 12]);
 }
+
+#[cfg(feature = "zerocopy-views")]
+#[test]
+fn record_replacement_stays_in_the_original_directory() {
+    use rs_mmap::MmapStruct;
+    // Change process-wide state only in a dedicated child test executable.
+    const CHILD: &str = "RS_MMAP_RECORD_CWD_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "record_replacement_stays_in_the_original_directory",
+            ])
+            .env(CHILD, "1")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
+    let initial = std::env::current_dir().unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let a = root.path().join("a");
+    let b = root.path().join("b");
+    std::fs::create_dir(&a).unwrap();
+    std::fs::create_dir(&b).unwrap();
+    for reopen in [false, true] {
+        let name = if reopen { "opened" } else { "created" };
+        std::env::set_current_dir(&a).unwrap();
+        let mut value = MmapStruct::create(name, 1u64).unwrap();
+        if reopen {
+            drop(value);
+            value = MmapStruct::open(name).unwrap();
+        }
+        std::fs::write(b.join(name), 2u64.to_ne_bytes()).unwrap();
+        std::env::set_current_dir(&b).unwrap();
+        *value = 3;
+        value.flush_atomic().unwrap();
+        assert_eq!(std::fs::read(a.join(name)).unwrap(), 3u64.to_ne_bytes());
+        *value = 4;
+        value.flush().unwrap();
+        assert_eq!(std::fs::read(a.join(name)).unwrap(), 4u64.to_ne_bytes());
+        assert_eq!(std::fs::read(b.join(name)).unwrap(), 2u64.to_ne_bytes());
+    }
+    std::env::set_current_dir(initial).unwrap();
+}

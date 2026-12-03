@@ -87,3 +87,41 @@ fn advice_uses_view_relative_ranges_on_unaligned_windows() {
     }
     assert_eq!(&*view, &data[17..130_018]);
 }
+
+#[cfg(windows)]
+#[test]
+fn cloned_handles_return_the_requested_bytes_and_preserve_the_cursor() {
+    let fixture = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(fixture.path(), (0u8..128).collect::<Vec<_>>()).unwrap();
+    check(fixture.reopen().unwrap());
+    let mut exclusive = tempfile::tempfile().unwrap();
+    exclusive
+        .write_all(&(0u8..128).collect::<Vec<_>>())
+        .unwrap();
+    check(exclusive);
+}
+
+#[cfg(windows)]
+fn check(mut original: std::fs::File) {
+    use std::io::{Seek, SeekFrom};
+    original.seek(SeekFrom::Start(33)).unwrap();
+    let sources = [11u8, 71].map(|offset| {
+        (
+            offset,
+            rs_mmap::ReadOnlyFile::new(original.try_clone().unwrap()).unwrap(),
+        )
+    });
+    let start = std::sync::Barrier::new(2);
+    std::thread::scope(|scope| {
+        for (offset, source) in &sources {
+            let start = &start;
+            scope.spawn(move || {
+                start.wait();
+                for _ in 0..512 {
+                    assert_eq!(source.view(u64::from(*offset), 1).unwrap()[0], *offset);
+                }
+            });
+        }
+    });
+    assert_eq!(original.stream_position().unwrap(), 33);
+}

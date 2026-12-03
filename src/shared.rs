@@ -9,6 +9,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 /// All participants must use aligned 64-bit atomic accesses to the backing
 /// words. Narrow stores use masked read-modify-write operations. Copying a
 /// range is not a transaction. Use a separate word for publication.
+/// Coordinate every mapping and descriptor, including padding and any
+/// future growth. Linux size seals do not enforce the access protocol.
 pub struct SharedMmap(pub(crate) Region);
 
 pub(crate) fn invalid(message: &str) -> MmapError {

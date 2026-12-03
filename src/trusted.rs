@@ -14,6 +14,75 @@ use crate::read_only_file::Stability;
 use crate::{HasPath, Mmap, MmapOptions, ReadOnly, ReadOnlyFile, ReadOnlyMmap, Result};
 use std::fs::File;
 
+#[cfg(windows)]
+pub(crate) fn reopen_reader(file: &File) -> std::io::Result<File> {
+    use std::os::windows::io::{AsRawHandle, FromRawHandle};
+    use windows_sys::Win32::{
+        Foundation::{GENERIC_READ, INVALID_HANDLE_VALUE},
+        Storage::FileSystem::{FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, ReOpenFile},
+    };
+    // SAFETY: file owns a live handle throughout the call. Reopening by handle
+    // keeps file identity even if the path has changed.
+    let handle = unsafe {
+        ReOpenFile(
+            file.as_raw_handle(),
+            GENERIC_READ,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            0,
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: ReOpenFile returned a fresh owned file handle.
+    Ok(unsafe { File::from_raw_handle(handle) })
+}
+
+pub(crate) fn page_size() -> Result<usize> {
+    #[cfg(unix)]
+    // SAFETY: sysconf takes a supported selector and no pointers.
+    let size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+    #[cfg(windows)]
+    let size = {
+        use windows_sys::Win32::System::SystemInformation::{GetSystemInfo, SYSTEM_INFO};
+        let mut info = SYSTEM_INFO::default();
+        // SAFETY: info is writable and lives through the call.
+        unsafe { GetSystemInfo(&raw mut info) };
+        info.dwPageSize
+    };
+    usize::try_from(size)
+        .ok()
+        .filter(|&n| n != 0)
+        .ok_or_else(|| std::io::Error::other("invalid system page size").into())
+}
+
+#[cfg(target_os = "linux")]
+fn request_pageout(base: *const u8, offset: usize, len: usize) -> Result<()> {
+    if len == 0 {
+        return Ok(());
+    }
+    let start = base.wrapping_add(offset);
+    let delta = start.addr() % page_size()?;
+    let size = len
+        .checked_add(delta)
+        .ok_or(crate::MmapError::UnsupportedPlatform)?;
+    // SAFETY: both callers retain the live mapping and check the byte range.
+    // Its first page includes the prefix added for madvise alignment. PAGEOUT
+    // requests normal reclaim/writeback, preserving contents and access rights
+    // even with outstanding references. Never fall back to DONTNEED here.
+    let result = unsafe {
+        libc::madvise(
+            start.wrapping_sub(delta).cast_mut().cast(),
+            size,
+            libc::MADV_PAGEOUT,
+        )
+    };
+    if result != 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    Ok(())
+}
+
 /// Proof that a caller accepted the file-stability contract.
 pub(crate) struct Stable {
     #[cfg(windows)]
@@ -502,7 +571,14 @@ mod live {
         ///
         /// # Safety
         /// Keep the file at least as long as the mapped range for its lifetime,
-        /// including the rounded end and any successful growth.
+        /// including the rounded end and any successful growth. Coordinate
+        /// every alias over the complete physical words, including prefix and
+        /// suffix padding and any future extension. For conflicting concurrent
+        /// accesses all participants must use the same aligned native-endian
+        /// 64-bit atomics. Exclude ordinary writes and mixed-width accesses
+        /// that would race with these operations. Never create incompatible
+        /// live references to this storage. A multiword copy also needs an
+        /// application protocol if readers require a consistent record.
         pub unsafe fn map_shared(self) -> Result<SharedMmap> {
             let (file, offset, len) = self.shared_parts()?;
             Region::map(file, offset, len)
@@ -516,6 +592,10 @@ mod live {
         }
         /// Consume the mapping and reopen a strictly larger window on the same
         /// file. Never shrink a file, even if another process grew it first.
+        /// Coordinate the entire expanded word range with peers before growth.
+        /// Newly visible bytes may already contain data. Initialize new fields
+        /// under exclusive coordination before publishing them to readers.
+        /// Failure consumes this view and can leave a physical extension.
         pub fn grow(self, new_len: usize) -> Result<Self> {
             let Region {
                 raw,
@@ -537,30 +617,29 @@ mod live {
             }
             Region::map(file, offset, new_len)
         }
-        /// Drop resident pages, retaining shared file contents. Linux only.
+        /// Request best-effort page reclaim on Linux 5.4+. Live views stay valid.
+        /// Success does not guarantee eviction or durability.
         pub fn release_pages(&self, range: Range<usize>) -> Result<()> {
             super::check_pages(&range, self.len())?;
             #[cfg(target_os = "linux")]
             {
-                if range.is_empty() {
-                    return Ok(());
-                }
-                // SAFETY: MAP_SHARED file pages reload from the same backing.
-                // Unlike anonymous/private storage there are no private edits.
-                unsafe {
-                    self.0.raw.unchecked_advise_range(
-                        memmap2::UncheckedAdvice::DontNeed,
-                        self.0.delta + range.start,
-                        range.len(),
-                    )?;
-                }
-                Ok(())
+                super::request_pageout(self.0.raw.as_ptr(), self.0.delta + range.start, range.len())
             }
             #[cfg(not(target_os = "linux"))]
             Err(MmapError::UnsupportedPlatform)
         }
         #[cfg(feature = "numa")]
+        /// Request policy for future faults on Linux shared memory (tmpfs,
+        /// including ordinary memfd storage). Existing pages are not migrated.
+        /// Regular disk file mappings do not honor a per-range policy.
         pub fn bind_to_node(&self, node: crate::NumaNode) -> Result<()> {
+            #[cfg(target_os = "linux")]
+            {
+                let fs = rustix::fs::fstatfs(&self.0.file).map_err(std::io::Error::from)?;
+                if i128::from(fs.f_type) != i128::from(libc::TMPFS_MAGIC) {
+                    return Err(MmapError::UnsupportedPlatform);
+                }
+            }
             super::bind_native(self.0.raw.as_ptr(), self.0.raw.len(), node)
         }
     }
@@ -612,6 +691,8 @@ mod live {
         impl SharedMmap {
             /// Create zeroed shared storage with permanent size seals. The
             /// descriptor length is rounded up to a whole atomic word.
+            /// Pass the logical length separately to peers. Size seals do
+            /// not serialize writers or make multiword updates atomic.
             pub fn sealed(len: usize) -> Result<Self> {
                 let end = extent(0, len)?;
                 let file = File::from(
@@ -625,6 +706,8 @@ mod live {
             }
             /// Map the entire descriptor, including any padding. Check permanent
             /// seals before reading the length, and retain the same open file.
+            /// Seals enforce length only. Coordinate all aliases using the
+            /// shared word protocol, including padding, even after export.
             pub fn from_sealed_fd(fd: impl AsFd) -> Result<Self> {
                 let file = File::from(fd.as_fd().try_clone_to_owned()?);
                 let seals = fcntl_get_seals(&file).map_err(io::Error::from)?;
@@ -636,6 +719,8 @@ mod live {
                 Region::map(file, 0, len)
             }
         }
+        /// Borrow the backing descriptor. It covers the entire file, including
+        /// any padding. Coordinate all users of the descriptor with live views.
         impl AsFd for SharedMmap {
             fn as_fd(&self) -> BorrowedFd<'_> {
                 self.0.file.as_fd()
@@ -656,24 +741,14 @@ fn check_pages(range: &std::ops::Range<usize>, len: usize) -> Result<()> {
 }
 
 impl ReadOnlyMmap {
-    /// Release resident Linux pages only for verified or trusted stable files.
+    /// Request best-effort reclaim on Linux 5.4+ for verified or trusted stable files.
+    /// Existing slices remain valid. The kernel may keep pages resident.
     /// Imported maps may contain private changes, so they are excluded.
     pub fn release_pages(&self, range: std::ops::Range<usize>) -> Result<()> {
         check_pages(&range, self.len())?;
         #[cfg(target_os = "linux")]
         if let crate::Backing::StableFile(map) = &self.backing {
-            if !range.is_empty() {
-                // SAFETY: this read-only file backing is immutable for the
-                // lifetime of the view. Refaulting restores identical bytes.
-                unsafe {
-                    map.unchecked_advise_range(
-                        memmap2::UncheckedAdvice::DontNeed,
-                        range.start,
-                        range.len(),
-                    )?;
-                }
-            }
-            return Ok(());
+            return request_pageout(map.as_ptr(), range.start, range.len());
         }
         Err(crate::MmapError::UnsupportedPlatform)
     }
@@ -767,6 +842,49 @@ mod shared_tests {
     }
 
     #[test]
+    fn overlapping_windows_preserve_adjacent_fields_in_one_word() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        file.as_file().set_len(16).unwrap();
+        let left = open(file.path(), 1, 7);
+        let right = open(file.path(), 0, 8);
+        let start = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let count = left.atomic_u32(3).unwrap();
+                start.wait();
+                for _ in 0..4096 {
+                    count.fetch_add(1, Ordering::AcqRel);
+                }
+            });
+            start.wait();
+            for n in 0..4096u32 {
+                right.write_from(1, &[n.to_le_bytes()[0], 12, 23]).unwrap();
+            }
+        });
+        assert_eq!(right.atomic_u32(4).unwrap().load(Ordering::Acquire), 4096);
+        let mut bytes = [0; 4];
+        right.read_into(0, &mut bytes).unwrap();
+        assert_eq!(bytes, [0, 255, 12, 23]);
+    }
+
+    #[cfg(all(feature = "numa", target_os = "linux"))]
+    #[test]
+    fn ordinary_shared_disk_mappings_reject_placement() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        if i128::from(rustix::fs::fstatfs(file.as_file()).unwrap().f_type)
+            == i128::from(libc::TMPFS_MAGIC)
+        {
+            return; // tmpfs supports a shared policy.
+        }
+        file.as_file().set_len(16).unwrap();
+        let map = open(file.path(), 0, 16);
+        assert!(matches!(
+            map.bind_to_node(crate::NumaNode(0)),
+            Err(crate::MmapError::UnsupportedPlatform)
+        ));
+    }
+
+    #[test]
     fn peer() {
         let Some(path) = std::env::var_os("RS_MMAP_TEST_PEER_PATH") else {
             return;
@@ -839,12 +957,15 @@ mod shared_tests {
         let map = open(file.path(), 0, 8);
         map.write_from(0, b"original").unwrap();
         let larger = map.grow(24).unwrap();
+        // Windows filesystems need not zero an extension. Initialize it
+        // explicitly while this fixture has a single writer.
+        larger.write_from(8, b"new data").unwrap();
         larger.write_from(16, b"extended").unwrap();
         larger.flush().unwrap();
         drop(larger);
         assert_eq!(
             std::fs::read(file.path()).unwrap(),
-            b"original\0\0\0\0\0\0\0\0extended"
+            b"originalnew dataextended"
         );
     }
 
@@ -866,7 +987,9 @@ mod shared_tests {
         assert_eq!(map.len(), 13);
         let peer = SharedMmap::from_sealed_fd(&map).unwrap();
         map.write_from(7, b"shared").unwrap();
+        let live = map.atomic_u8(7).unwrap();
         map.release_pages(1..13).unwrap();
+        assert_eq!(live.load(Ordering::Acquire), b's');
         let mut out = [0; 6];
         peer.read_into(7, &mut out).unwrap();
         assert_eq!(&out, b"shared");
@@ -887,7 +1010,11 @@ mod shared_tests {
         );
         // SAFETY: the fixture is immutable until both maps drop.
         let stable = unsafe { options().map_stable() }.unwrap();
+        let owner = stable.into_read_only();
+        let stable = owner.clone();
+        let borrowed = &owner[1..8];
         stable.release_pages(1..8).unwrap();
+        assert_eq!(borrowed, &[0; 7]);
         assert_eq!(stable[1], 0);
         assert!(stable.release_pages(0..17).is_err());
         let private = memmap2::MmapMut::map_anon(16)
@@ -899,5 +1026,40 @@ mod shared_tests {
                 .release_pages(0..8)
                 .is_err()
         );
+    }
+}
+
+#[cfg(all(test, not(miri)))]
+mod stable_regressions {
+    use crate::ReadOnlyFile;
+
+    #[test]
+    fn stable_source_survives_gaps_and_views_outlive_source() {
+        let f = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(f.path(), b"abcdefgh").unwrap();
+        // SAFETY: this private file remains unchanged until source and views drop.
+        let source = unsafe { ReadOnlyFile::new_stable(f.reopen().unwrap()) }
+            .unwrap()
+            .max_snapshot(1);
+        assert_eq!(&*source.view(0, 2).unwrap(), b"ab");
+        let view = source.view(6, 2).unwrap();
+        #[cfg(feature = "numa")]
+        assert!(matches!(
+            view.bind_to_node(crate::NumaNode(0)),
+            Err(crate::MmapError::UnsupportedPlatform)
+        ));
+        #[cfg(feature = "tokio")]
+        {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .build()
+                .unwrap();
+            assert!(matches!(
+                runtime.block_on(std::sync::Arc::new(source).snapshot_async(0, 2)),
+                Err(crate::MmapError::SnapshotTooLarge { len: 2, limit: 1 })
+            ));
+        }
+        #[cfg(not(feature = "tokio"))]
+        drop(source);
+        assert_eq!(&*view, b"gh");
     }
 }

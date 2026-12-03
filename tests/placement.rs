@@ -35,3 +35,21 @@ fn placement_requests_a_real_node_or_reports_the_os_restriction() {
         Err(e) => panic!("node binding failed: {e}"),
     }
 }
+
+#[test]
+fn unclassified_imports_do_not_claim_numa_support() {
+    let raw = memmap2::MmapMut::map_anon(4096).unwrap();
+    let map = Mmap::<ReadWrite>::from(raw);
+    assert!(matches!(
+        map.bind_to_node(NumaNode(0)),
+        Err(MmapError::UnsupportedPlatform)
+    ));
+    let raw = memmap2::MmapMut::map_anon(4096)
+        .unwrap()
+        .make_read_only()
+        .unwrap();
+    assert!(matches!(
+        ReadOnlyMmap::from(raw).bind_to_node(NumaNode(0)),
+        Err(MmapError::UnsupportedPlatform)
+    ));
+}
