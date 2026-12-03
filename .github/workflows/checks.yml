@@ -79,9 +79,11 @@ jobs:
       - uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c
         with:
           tool: cargo-public-api@0.53.0
-      - name: Reject public API removals and changes since 0.4.0
+      - name: Reject public API removals and changes since 0.4.0 and 0.4.1
         shell: bash
-        run: bash scripts/check-additive.sh
+        run: |
+          bash scripts/check-additive.sh 04ca495c1655b93413e90b8a5253c1bcf3fea8d0
+          bash scripts/check-additive.sh
 
   miri:
     runs-on: ubuntu-24.04

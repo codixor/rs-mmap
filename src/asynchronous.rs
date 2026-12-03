@@ -32,8 +32,9 @@ impl Mmap<ReadWrite> {
 }
 #[cfg(any(unix, windows))]
 impl crate::ReadOnlyFile {
-    /// Copy a window on the blocking pool, including page faults on stable files.
+    /// Copy into one owned buffer on the blocking pool. The snapshot limit
+    /// applies even when this source can provide a direct view.
     pub async fn snapshot_async(self: Arc<Self>, offset: u64, len: usize) -> Result<Vec<u8>> {
-        blocking(move || Ok(self.view(offset, len)?.to_vec())).await
+        blocking(move || self.snapshot_vec(offset, len)).await
     }
 }

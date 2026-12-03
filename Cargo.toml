@@ -6,7 +6,7 @@ repository = "https://github.com/codixor/rs-mmap"
 edition = "2024"
 rust-version = "1.99"
 license = "MIT OR Apache-2.0"
-version = "0.4.1"
+version = "0.4.2"
 include = ["/src/**", "/tests/**", "/examples/**", "/benches/**", "/Cargo.toml", "/Cargo.lock", "/rust-toolchain.toml", "/README.md", "/LICENSE-*"]
 keywords = ["mmap", "memmap", "bytes", "io"]
 categories = ["filesystem", "memory-management"]
@@ -28,6 +28,7 @@ memmap2 = "0.9.12"
 windows-sys = { version = "0.61.2", features = [
   "Win32_Foundation",
   "Win32_Security",
+  "Win32_Storage_FileSystem",
   "Win32_System_Memory",
   "Win32_System_SystemInformation",
 ] }
@@ -40,8 +41,10 @@ proptest = { version = "1", default-features = false, features = ["std"] }
 tempfile = "3.27.0"
 serde_json = { version = "1.0.149", default-features = false, features = ["std"] }
 
-[target.'cfg(target_os = "linux")'.dependencies]
+[target.'cfg(unix)'.dependencies]
 libc = "0.2"
+
+[target.'cfg(target_os = "linux")'.dependencies]
 rustix = { version = "1.1", optional = true, features = ["thread", "fs", "param"] }
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]

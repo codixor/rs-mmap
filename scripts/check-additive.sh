@@ -2,7 +2,7 @@
 # Compare full public signatures, including trait implementations and re-exports.
 set -euo pipefail
 export LC_ALL=C CARGO_TERM_COLOR=never
-base=04ca495c1655b93413e90b8a5253c1bcf3fea8d0 # v0.4.0
+base=${1:-098440d675538469e6ef23cc4ba7a083d49862df} # v0.4.1
 tmp=$(mktemp -d)
 mkdir "$tmp/base"
 git archive "$base" | tar -x -C "$tmp/base"

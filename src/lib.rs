@@ -73,6 +73,8 @@ enum Backing {
     #[cfg(any(unix, windows))]
     Memmap2(Arc<memmap2::Mmap>),
     #[cfg(any(unix, windows))]
+    Anonymous(Arc<memmap2::Mmap>),
+    #[cfg(any(unix, windows))]
     StableFile(Arc<memmap2::Mmap>),
     /// A view of a shared Windows mapping object created for a stable file.
     #[cfg(windows)]
@@ -90,6 +92,13 @@ pub struct ReadOnlyMmap {
 }
 
 impl ReadOnlyMmap {
+    #[cfg(any(unix, windows))]
+    pub(crate) fn anonymous(map: memmap2::Mmap) -> Self {
+        Self {
+            backing: Backing::Anonymous(Arc::new(map)),
+        }
+    }
+
     /// Opens the complete file as immutable bytes. Ordinary files are copied.
     pub fn open(path: impl AsRef<std::path::Path>) -> Result<Self> {
         Self::open_options(path, 0, None)
@@ -133,7 +142,7 @@ impl ReadOnlyMmap {
         match &self.backing {
             Backing::Owned(bytes) => bytes,
             #[cfg(any(unix, windows))]
-            Backing::Memmap2(map) | Backing::StableFile(map) => map,
+            Backing::Memmap2(map) | Backing::Anonymous(map) | Backing::StableFile(map) => map,
             #[cfg(windows)]
             Backing::Section(view) => view.as_slice(),
         }

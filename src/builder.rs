@@ -169,9 +169,9 @@ impl MmapOptions<HasPath> {
                 view.advise_range(0..view.len(), self.advice)?;
                 view.into_read_only()
             } else {
-                self.allocate()?.make_read_only()?.into()
+                crate::ReadOnlyMmap::anonymous(self.allocate()?.make_read_only()?)
             };
-            self.touch(&bytes);
+            self.touch(&bytes)?;
             Ok(Mmap(ReadOnly(bytes)))
         }
     }
@@ -200,7 +200,7 @@ impl MmapOptions<HasPath> {
             } else {
                 Mmap::from_anonymous(self.allocate()?)
             };
-            self.touch(&map);
+            self.touch(&map)?;
             Ok(map)
         }
         #[cfg(not(any(unix, windows)))]
@@ -218,12 +218,17 @@ impl MmapOptions<HasPath> {
         Ok(())
     }
     #[cfg(any(unix, windows))]
-    fn touch(&self, bytes: &[u8]) {
+    fn touch(&self, bytes: &[u8]) -> Result<()> {
         if self.prefault {
-            for chunk in bytes.chunks(4096) {
-                std::hint::black_box(chunk[0]);
+            for i in page_offsets(
+                bytes.as_ptr().addr(),
+                bytes.len(),
+                crate::trusted::page_size()?,
+            ) {
+                std::hint::black_box(bytes[i]);
             }
         }
+        Ok(())
     }
     #[cfg(any(unix, windows))]
     fn allocate(&self) -> Result<memmap2::MmapMut> {
@@ -283,4 +288,20 @@ impl MmapOptions<HasPath> {
         let len = crate::read_only_file::range_len(file.metadata()?.len(), self.offset, self.len)?;
         Ok((file, self.offset, len))
     }
+}
+
+#[cfg(any(unix, windows))]
+fn page_offsets(base: usize, len: usize, page: usize) -> impl Iterator<Item = usize> {
+    let next = page - base % page;
+    (0..len.min(1)).chain((next..len).step_by(page))
+}
+
+#[cfg(all(test, any(unix, windows)))]
+#[test]
+fn prefault_visits_each_intersecting_page_once() {
+    let offsets = |base, len, page| page_offsets(base, len, page).collect::<Vec<_>>();
+    assert_eq!(offsets(4095, 2, 4096), [0, 1]);
+    assert_eq!(offsets(0, 8192, 4096), [0, 4096]);
+    assert_eq!(offsets(1, 32768, 16384), [0, 16383, 32767]);
+    assert_eq!(offsets(1, 0, 4096), Vec::<usize>::new());
 }

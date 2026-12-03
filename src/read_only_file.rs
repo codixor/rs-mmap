@@ -17,7 +17,7 @@ pub struct ReadOnlyFile {
     stability: Stability,
     max_snapshot: usize,
     #[cfg(windows)]
-    cursor: std::sync::Mutex<()>,
+    reader: std::sync::OnceLock<Option<File>>,
 }
 
 /// How a source knows that its file cannot change under a mapping.
@@ -59,7 +59,9 @@ pub(crate) fn range_len(file_len: u64, offset: u64, length: Option<usize>) -> Re
 
 impl ReadOnlyFile {
     /// Captures the current length. The handle must support reading and seeking.
-    /// On Windows, use a separate handle for concurrent cursor-based I/O.
+    /// On Windows, snapshots reopen the same file with an independent cursor.
+    /// If sharing rules prevent reopening, coordinate external cursor users.
+    /// The fallback restores the original position after each positional read.
     pub fn new(file: File) -> Result<Self> {
         Self::with_stability(file, Stability::Verified)
     }
@@ -75,7 +77,7 @@ impl ReadOnlyFile {
             stability,
             max_snapshot: crate::DEFAULT_MAX_SNAPSHOT,
             #[cfg(windows)]
-            cursor: std::sync::Mutex::new(()),
+            reader: std::sync::OnceLock::new(),
         })
     }
 
@@ -112,34 +114,85 @@ impl ReadOnlyFile {
             Err(e) if e.not_safe() || e.not_supported() => {}
             Err(e) => return Err(io::Error::from(e).into()),
         }
+        self.check_copy_limit(len)?;
+        let mut snapshot = memmap2::MmapMut::map_anon(len)?;
+        self.read_exact(offset, &mut snapshot)?;
+        Ok(FileView {
+            bytes: ReadOnlyMmap::anonymous(snapshot.make_read_only()?),
+            file_mapped: false,
+        })
+    }
+
+    fn check_copy_limit(&self, len: usize) -> Result<()> {
         if len > self.max_snapshot {
             return Err(MmapError::SnapshotTooLarge {
                 len,
                 limit: self.max_snapshot,
             });
         }
-        let mut snapshot = memmap2::MmapMut::map_anon(len)?;
-        #[cfg(unix)]
-        std::os::unix::fs::FileExt::read_exact_at(&self.file, &mut snapshot, offset)?;
-        #[cfg(windows)]
-        {
-            use std::io::{Read, Seek, SeekFrom};
-            let _lock = self
-                .cursor
-                .lock()
-                .map_err(|_| io::Error::other("file cursor lock poisoned"))?;
-            let mut file = &self.file;
-            let previous = file.stream_position()?;
-            file.seek(SeekFrom::Start(offset))?;
-            let read = file.read_exact(&mut snapshot);
-            let restore = file.seek(SeekFrom::Start(previous));
-            read?;
-            restore?;
+        Ok(())
+    }
+
+    #[cfg(feature = "tokio")]
+    pub(crate) fn snapshot_vec(&self, offset: u64, len: usize) -> Result<Vec<u8>> {
+        range_len(self.len, offset, Some(len))?;
+        self.check_copy_limit(len)?;
+        let mut bytes = Vec::new();
+        bytes
+            .try_reserve_exact(len)
+            .map_err(|e| io::Error::new(io::ErrorKind::OutOfMemory, e))?;
+        bytes.resize(len, 0);
+        self.read_exact(offset, &mut bytes)?;
+        Ok(bytes)
+    }
+
+    #[cfg(unix)]
+    fn read_exact(&self, offset: u64, dst: &mut [u8]) -> Result<()> {
+        std::os::unix::fs::FileExt::read_exact_at(&self.file, dst, offset)?;
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    fn read_exact(&self, offset: u64, dst: &mut [u8]) -> Result<()> {
+        use std::io::{Seek, SeekFrom};
+        use std::os::windows::fs::FileExt;
+        static RESTORE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        fn read_at(file: &File, mut pos: u64, mut out: &mut [u8]) -> io::Result<()> {
+            while !out.is_empty() {
+                match file.seek_read(out, pos) {
+                    Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
+                    Ok(n) => {
+                        pos += n as u64; // The complete range was checked before reading.
+                        out = &mut out[n..];
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                    Err(e) => return Err(e),
+                }
+            }
+            Ok(())
         }
-        Ok(FileView {
-            bytes: snapshot.make_read_only()?.into(),
-            file_mapped: false,
-        })
+
+        // Reopening by handle isolates the caller's cursor. Explicit offsets
+        // also make concurrent reads on this same source independent.
+        if let Some(file) = self
+            .reader
+            .get_or_init(|| crate::trusted::reopen_reader(&self.file).ok())
+        {
+            return Ok(read_at(file, offset, dst)?);
+        }
+        // Exclusive and delete-on-close files may forbid reopening. seek_read
+        // still positions each read independently, but also moves the cursor.
+        // Serialize save/restore across sources that might hold duplicate handles.
+        let _guard = RESTORE
+            .lock()
+            .map_err(|_| io::Error::other("cursor lock poisoned"))?;
+        let mut file = &self.file;
+        let previous = file.stream_position()?;
+        let result = read_at(file, offset, dst);
+        let restored = file.seek(SeekFrom::Start(previous));
+        result?;
+        restored?;
+        Ok(())
     }
 
     /// Returns exactly the requested bytes or an error on a short read.
@@ -181,7 +234,9 @@ impl FileView {
             return Ok(());
         }
         #[cfg(unix)]
-        if let crate::Backing::Memmap2(map) | crate::Backing::StableFile(map) = &self.bytes.backing
+        if let crate::Backing::Memmap2(map)
+        | crate::Backing::Anonymous(map)
+        | crate::Backing::StableFile(map) = &self.bytes.backing
         {
             let hint = match advice {
                 MemoryAdvice::Sequential => memmap2::Advice::Sequential,
