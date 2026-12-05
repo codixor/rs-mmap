@@ -148,7 +148,7 @@ On Linux 5.4 and later, `release_pages` requests `MADV_PAGEOUT` on the intersect
 
 ## Platform checks
 
-WebAssembly supports owned bytes and checked slices. Native file mappings and the Tokio wrappers are unavailable there. The development toolchain is Rust 1.100. CI also checks the Rust 1.99 minimum, mobile and WebAssembly compilation, dependency policy, bounded Linux fuzzing, Miri on the in-memory atomic logic and the public API against 0.4.0 and 0.4.1. Only `src/trusted.rs` may contain unsafe Rust, including in tests and benchmarks.
+WebAssembly supports owned bytes and checked slices. Native file mappings and the Tokio wrappers are unavailable there. The development toolchain is Rust 1.100. Linux CI checks dependency policy, bounded fuzzing, Miri on the in-memory atomic logic and the public API against 0.4.0 and 0.4.1. Run `bash scripts/target-matrix.sh` separately for cross-target checks. Only `src/trusted.rs` may contain unsafe Rust, including in tests and benchmarks.
 
 Run `cargo bench --bench file_windows` for snapshots and positional reads, plus a verified sealed mapping on Linux. For the original trusted mapping comparison on native systems run `cargo test --release --lib trusted_file_windows -- --ignored`. Both use a 64 MiB fixture by default. [Historical measurements](https://github.com/codixor/rs-mmap/tree/v0.2.3/benchmarks) predate this release.
 

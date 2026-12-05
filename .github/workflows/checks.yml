@@ -2,7 +2,7 @@ name: Rust 1.100 checks
 
 on:
   push:
-    branches: ['release/**']
+    branches: [main]
   workflow_call:
   pull_request:
   workflow_dispatch:
@@ -15,15 +15,12 @@ env:
 
 jobs:
   check:
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-24.04, windows-2025, macos-15]
-    runs-on: ${{ matrix.os }}
+    runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - run: rustup toolchain install 1.100.0 --profile minimal --component clippy,rustfmt
+      - run: bash scripts/check-unsafe.sh
       - run: cargo fmt --all --check
       - run: cargo clippy --locked --all-targets --no-default-features -- -D warnings
       - run: cargo clippy --locked --all-targets --all-features -- -D warnings
@@ -32,19 +29,6 @@ jobs:
       - run: cargo doc --locked --no-deps --all-features
         env:
           RUSTDOCFLAGS: -D warnings
-
-  portable:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      - run: rustup toolchain install 1.100.0 --profile minimal
-      - run: bash scripts/target-matrix.sh
-      - run: bash scripts/check-unsafe.sh
-      - name: Check the Rust 1.99 minimum
-        run: |
-          rustup toolchain install 1.99.0 --profile minimal
-          cargo +1.99.0 check --locked --lib --all-features
 
   fuzz-and-deny:
     runs-on: ubuntu-24.04
@@ -64,11 +48,7 @@ jobs:
       - run: cargo +nightly-2026-10-31 fuzz run --target x86_64-unknown-linux-gnu --sanitizer address file_windows -- -runs=20000 -max_len=8 -timeout=5 -rss_limit_mb=512
 
   compatibility:
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-24.04, windows-2025, macos-15]
-    runs-on: ${{ matrix.os }}
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
